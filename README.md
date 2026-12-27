@@ -49,7 +49,7 @@ import (
 
 func main() {
 	// Create a new engine server.
-	server, err := engine.New(ServerConfig{...})
+	server, err := engine.New(engine.ServerConfig{...})
 	if err != nil {
 		// do something
 	}
