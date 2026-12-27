@@ -146,7 +146,7 @@ func (r *Router) RegisterCallback(cfg CallbackConfig) error {
 		return err
 	}
 
-	// Check if callback already exists
+	// An executing callback can reject a duplicate without taking the write lock.
 	if _, err := r.Lookup(cfg.Namespace, cfg.Capability, cfg.Operation); err == nil {
 		return ErrCallbackExists
 	}
@@ -155,8 +155,14 @@ func (r *Router) RegisterCallback(cfg CallbackConfig) error {
 	r.Lock()
 	defer r.Unlock()
 
+	// Another registration may have inserted this key since the lookup.
+	key := fmt.Sprintf("%s:%s:%s", cfg.Namespace, cfg.Capability, cfg.Operation)
+	if _, exists := r.callbacks[key]; exists {
+		return ErrCallbackExists
+	}
+
 	// Add callback to map
-	r.callbacks[fmt.Sprintf("%s:%s:%s", cfg.Namespace, cfg.Capability, cfg.Operation)] = &Callback{
+	r.callbacks[key] = &Callback{
 		Namespace:  cfg.Namespace,
 		Capability: cfg.Capability,
 		Operation:  cfg.Operation,

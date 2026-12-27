@@ -364,6 +364,145 @@ func TestRouter(t *testing.T) { //nolint:gocyclo,gocognit,cyclop // Test functio
 	}
 }
 
+func TestRegisterCallbackConcurrentDuplicate(t *testing.T) {
+	const (
+		attempts   = 32
+		iterations = 100
+		namespace  = "default"
+		capability = "counter"
+		operation  = "increment"
+	)
+
+	type registration struct {
+		id  int
+		err error
+	}
+
+	for iteration := 0; iteration < iterations; iteration++ {
+		router, err := New(RouterConfig{})
+		if err != nil {
+			t.Fatalf("Unexpected error creating router: %s", err)
+		}
+
+		start := make(chan struct{})
+		results := make(chan registration, attempts)
+		for id := 0; id < attempts; id++ {
+			go func(id int) {
+				cfg := CallbackConfig{
+					Namespace:  namespace,
+					Capability: capability,
+					Operation:  operation,
+					Func: func(_ []byte) ([]byte, error) {
+						return []byte(fmt.Sprint(id)), nil
+					},
+				}
+				<-start
+				results <- registration{id: id, err: router.RegisterCallback(cfg)}
+			}(id)
+		}
+		close(start)
+
+		winner := -1
+		successes := 0
+		for attempt := 0; attempt < attempts; attempt++ {
+			result := <-results
+			switch result.err {
+			case nil:
+				winner = result.id
+				successes++
+			case ErrCallbackExists:
+			default:
+				t.Errorf("Iteration %d, registration %d returned unexpected error: %v", iteration, result.id, result.err)
+			}
+		}
+		if successes != 1 {
+			t.Fatalf("Iteration %d: got %d successful registrations, expected 1", iteration, successes)
+		}
+
+		cb, err := router.Lookup(namespace, capability, operation)
+		if err != nil {
+			t.Fatalf("Iteration %d: unexpected error looking up callback: %s", iteration, err)
+		}
+		got, err := cb.Func(nil)
+		if want := fmt.Sprint(winner); err != nil || string(got) != want {
+			t.Fatalf("Iteration %d: stored callback returned (%q, %v), expected (%q, nil)", iteration, got, err, want)
+		}
+	}
+}
+
+func TestRegisterCallbackDuplicateDuringCallback(t *testing.T) {
+	const (
+		namespace      = "default"
+		capability     = "counter"
+		outerOperation = "increment"
+		otherOperation = "reset"
+	)
+	tests := []struct {
+		name      string
+		operation string
+	}{
+		{name: "Different existing key", operation: otherOperation},
+		{name: "Own key", operation: outerOperation},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			router, err := New(RouterConfig{})
+			if err != nil {
+				t.Fatalf("Unexpected error creating router: %s", err)
+			}
+
+			other := CallbackConfig{
+				Namespace:  namespace,
+				Capability: capability,
+				Operation:  otherOperation,
+				Func:       func(input []byte) ([]byte, error) { return input, nil },
+			}
+			if err := router.RegisterCallback(other); err != nil {
+				t.Fatalf("Unexpected error registering other callback: %s", err)
+			}
+
+			duplicate := other
+			duplicate.Operation = tc.operation
+			outer := CallbackConfig{
+				Namespace:  namespace,
+				Capability: capability,
+				Operation:  outerOperation,
+				Func: func(_ []byte) ([]byte, error) {
+					return nil, router.RegisterCallback(duplicate)
+				},
+			}
+			if err := router.RegisterCallback(outer); err != nil {
+				t.Fatalf("Unexpected error registering outer callback: %s", err)
+			}
+
+			done := make(chan error, 1)
+			go func() {
+				_, err := router.Callback(context.Background(), namespace, capability, outerOperation, nil)
+				if err != ErrCallbackExists {
+					done <- fmt.Errorf("callback returned %v, expected %v", err, ErrCallbackExists)
+					return
+				}
+
+				_, err = router.Lookup(namespace, capability, tc.operation)
+				if err != nil {
+					err = fmt.Errorf("lookup after callback: %w", err)
+				}
+				done <- err
+			}()
+
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("Timed out waiting for callback and subsequent lookup")
+			}
+		})
+	}
+}
+
 func ExampleNew() {
 	// Create a new router
 	router, err := New(RouterConfig{})
